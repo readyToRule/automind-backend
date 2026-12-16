@@ -48,6 +48,7 @@ const groq = new Groq({
 async function generateAIResponse(prompt) {
   const completion = await groq.chat.completions.create({
     model: process.env.GROQ_MODEL || "openai/gpt-oss-120b",
+    max_completion_tokens: 8192,
     messages: [
       {
         role: "user",
@@ -56,7 +57,9 @@ async function generateAIResponse(prompt) {
     ],
   });
 
-  return completion.choices[0].message.content;
+  const answer = completion.choices[0]?.message?.content;
+  if (typeof answer !== "string" || !answer.trim()) throw new Error("Empty AI response");
+  return answer;
 }
 
 const VERIFY_TOKEN = process.env.VERIFY_TOKEN;
@@ -102,8 +105,25 @@ async function requireAuth(req, res, next) {
   }
 }
 
+// Process-local quota: resets on restart; persistent quotas are a future requirement.
+const generationUsage = new Map();
+function limitGeneration(req, res, next) {
+  const day = new Date().toISOString().slice(0, 10);
+  for (const [id, entry] of generationUsage) {
+    if (entry.day !== day) generationUsage.delete(id);
+  }
+  const id = req.user.id;
+  const entry = generationUsage.get(id) || { day, count: 0 };
+  if (entry.count >= 10 || (!generationUsage.has(id) && generationUsage.size >= 10000)) {
+    return res.status(429).json({ error: "Generation limit reached. Try again later." });
+  }
+  entry.count += 1;
+  generationUsage.set(id, entry);
+  return next();
+}
+
 // --- UPDATED FSD GENERATION ROUTE ---
-app.post("/generate-fsd", requireAuth, upload.single("file"), async (req, res) => {
+app.post("/generate-fsd", requireAuth, limitGeneration, upload.single("file"), async (req, res) => {
   try {
     const { requirement, template } = req.body || {};
     if (template !== undefined && (typeof template !== "string" || template.length > 20000)) return res.status(400).json({ error: "Invalid template." });
@@ -203,7 +223,7 @@ ${formatInstructions}
 });
 
 // --- NEW TEST CASE GENERATION ROUTE ---
-app.post("/generate-test-cases", requireAuth, async (req, res) => {
+app.post("/generate-test-cases", requireAuth, limitGeneration, async (req, res) => {
   try {
     const { requirement } = req.body || {};
 
