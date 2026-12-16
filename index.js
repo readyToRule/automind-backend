@@ -14,12 +14,32 @@ const { Document, Packer, Paragraph, TextRun } = docx;
 
 const app = express();
 
-app.use(express.json());
-app.use(cors());
+app.disable("x-powered-by");
+app.use((req, res, next) => {
+  res.set("X-Content-Type-Options", "nosniff");
+  res.set("X-Frame-Options", "DENY");
+  res.set("Referrer-Policy", "no-referrer");
+  res.set("Cache-Control", "no-store");
+  next();
+});
+const allowedOrigins = new Set((process.env.ALLOWED_ORIGINS || "https://ai-automation-website-puce.vercel.app").split(",").map(value => value.trim()));
+app.use(cors({ origin: (origin, callback) => callback(null, !origin || allowedOrigins.has(origin)), methods: ["GET", "POST"], allowedHeaders: ["Content-Type", "Authorization"] }));
+app.use(express.json({ limit: "100kb" }));
 
 // --- NEW MIDDLEWARE SETUP ---
 // Using memory storage so Vercel/Render/etc. don't need a physical file system
-const upload = multer({ storage: multer.memoryStorage() });
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 2 * 1024 * 1024, files: 1, fields: 2, fieldSize: 60000, parts: 3 },
+  fileFilter(req, file, callback) {
+    if (!/\.docx$/i.test(file.originalname)) {
+      const error = new Error("Unsupported file type");
+      error.status = 415;
+      return callback(error);
+    }
+    callback(null, true);
+  },
+});
 
 const groq = new Groq({
   apiKey: process.env.GROQ_API_KEY,
@@ -85,10 +105,11 @@ async function requireAuth(req, res, next) {
 // --- UPDATED FSD GENERATION ROUTE ---
 app.post("/generate-fsd", requireAuth, upload.single("file"), async (req, res) => {
   try {
-    const { requirement, template } = req.body;
+    const { requirement, template } = req.body || {};
+    if (template !== undefined && (typeof template !== "string" || template.length > 20000)) return res.status(400).json({ error: "Invalid template." });
     const file = req.file; // This comes from multer
 
-    if (!requirement || requirement.trim() === "") {
+    if (typeof requirement !== "string" || !requirement.trim() || requirement.length > 20000) {
       return res.status(400).json({ error: "Requirement is required" });
     }
 
@@ -174,10 +195,9 @@ ${formatInstructions}
     res.json({ fsd: fsdText });
 
   } catch (error) {
-    console.error("FSD generation error:", error.response?.data || error.message);
+    console.error("FSD generation error:", error.name);
     res.status(500).json({
       error: "Failed to generate FSD",
-      details: error.response?.data || error.message,
     });
   }
 });
@@ -185,9 +205,9 @@ ${formatInstructions}
 // --- NEW TEST CASE GENERATION ROUTE ---
 app.post("/generate-test-cases", requireAuth, async (req, res) => {
   try {
-    const { requirement } = req.body;
+    const { requirement } = req.body || {};
 
-    if (!requirement || requirement.trim() === "") {
+    if (typeof requirement !== "string" || !requirement.trim() || requirement.length > 20000) {
       return res.status(400).json({ error: "Requirement is required" });
     }
 
@@ -217,10 +237,9 @@ Please output the test cases in the following structured format for each case:
 
     res.json({ testCases });
   } catch (error) {
-    console.error("Test Case generation error:", error.response?.data || error.message);
+    console.error("Test Case generation error:", error.name);
     res.status(500).json({
       error: "Failed to generate Test Cases",
-      details: error.response?.data || error.message,
     });
   }
 });
@@ -268,6 +287,12 @@ app.post("/chatbot-preview", requireAuth, async (req,res) => {
     if(!answer) return res.status(502).json({error:"No response from AI provider."});
     res.json({answer});
   } catch(error){console.error("Chatbot preview failed",error.status||error.name);res.status(502).json({error:"Chatbot service unavailable. Try again later."});}
+});
+
+app.use((error, req, res, next) => {
+  if (res.headersSent) return next(error);
+  const status = error instanceof multer.MulterError ? (error.code === "LIMIT_FILE_SIZE" ? 413 : 400) : [400, 413, 415].includes(error.status) ? error.status : 500;
+  res.status(status).json({ error: status === 413 ? "Request too large." : status === 415 ? "Unsupported file type." : status === 400 ? "Invalid request." : "Internal server error." });
 });
 
 const PORT = process.env.PORT || 3000;
