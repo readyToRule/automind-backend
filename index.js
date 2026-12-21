@@ -306,6 +306,8 @@ app.post("/website-knowledge", requireAuth, async (req,res) => {
   } finally {activeImports--;}
 });
 
+require("./qaRoutes")(app, requireAuth);
+
 const PORT = process.env.PORT || 3000;
 
 app.listen(PORT, () => {
