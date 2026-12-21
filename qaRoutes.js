@@ -41,6 +41,27 @@ function mount(app, requireAuth) {
     } catch(e){console.error("QA dispatch",e.message);res.status(502).json({error:"Unable to start regression. Check runner configuration."});}
     finally{dispatching=false;}
   });
+  app.get("/qa/runs/:id/evidence",requireAuth,guard,async(req,res)=>{
+    const id=req.params.id,ticket=req.get("x-qa-ticket")||"",suite=req.get("x-qa-suite")||"regression";
+    if(!/^[a-f0-9-]{36}$/.test(id)||!/^[a-f0-9]{64}$/.test(ticket)||!crypto.timingSafeEqual(Buffer.from(ticket),Buffer.from(signature(id,req.user.id,suite))))return res.status(404).json({error:"Run not found."});
+    try{
+      const data=await github(WORKFLOW+"/runs?event=workflow_dispatch&branch=main&per_page=50");
+      const run=data.workflow_runs.find(r=>r.display_title==="QA "+id);
+      if(!run||run.status!=="completed")return res.status(409).json({error:"Evidence is not ready."});
+      const list=await github("/actions/runs/"+run.id+"/artifacts");
+      const artifact=list.artifacts.find(a=>a.name==="qa-regression-report"&&!a.expired);
+      if(!artifact)return res.status(404).json({error:"No evidence archive is available."});
+      if(artifact.size_in_bytes>25000000)return res.status(413).json({error:"Evidence exceeds download limit."});
+      const response=await fetch(ROOT+"/actions/artifacts/"+artifact.id+"/zip",{headers:{Authorization:"Bearer "+process.env.QA_GITHUB_TOKEN,Accept:"application/vnd.github+json"},redirect:"manual",signal:AbortSignal.timeout(15000)});
+      const location=response.headers.get("location");
+      if(response.status!==302||!location||new URL(location).protocol!=="https:")throw new Error("Archive unavailable");
+      const zip=await fetch(location,{redirect:"error",signal:AbortSignal.timeout(30000)});
+      if(!zip.ok||!zip.body)throw new Error("Archive unavailable");
+      const reader=zip.body.getReader();let size=0;const chunks=[];
+      while(true){const {done,value}=await reader.read();if(done)break;size+=value.length;if(size>25000000){await reader.cancel();return res.status(413).json({error:"Evidence exceeds download limit."});}chunks.push(Buffer.from(value));}
+      res.type("application/zip").attachment("qa-evidence-"+run.run_number+".zip").send(Buffer.concat(chunks));
+    }catch(e){console.error("QA evidence",e.name);res.status(502).json({error:"Unable to retrieve evidence."});}
+  });
   app.get("/qa/runs/:id",requireAuth,guard,async(req,res)=>{
     const id=req.params.id, ticket=req.get("x-qa-ticket")||"", suite=req.get("x-qa-suite")||"regression";
     if(!/^[a-f0-9-]{36}$/.test(id)||!/^[a-f0-9]{64}$/.test(ticket)||!crypto.timingSafeEqual(Buffer.from(ticket),Buffer.from(signature(id,req.user.id,suite)))) return res.status(404).json({error:"Run not found."});
