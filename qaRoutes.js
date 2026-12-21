@@ -24,6 +24,36 @@ function mount(app, requireAuth) {
     if (!req.user.email_confirmed_at || req.user.email?.toLowerCase()!==process.env.QA_ALLOWED_EMAIL.trim().toLowerCase()) return res.status(403).json({error:"QA pilot access is restricted."});
     next();
   };
+  app.post("/qa/projects/approve",requireAuth,guard,async(req,res)=>{
+    const {projectId,authorized}=req.body||{};
+    if(authorized!==true||typeof projectId!=="string"||!/^[a-f0-9-]{36}$/.test(projectId))return res.status(400).json({error:"Confirm organizational authorization first."});
+    try{
+      const endpoint=process.env.SUPABASE_URL.replace(/\/$/,"")+"/rest/v1/qa_projects?id=eq."+projectId+"&owner_id=eq."+req.user.id;
+      const headers={apikey:process.env.SUPABASE_ANON_KEY,Authorization:req.get("authorization"),"Content-Type":"application/json"};
+      const response=await fetch(endpoint+"&select=id,url,environment",{headers,signal:AbortSignal.timeout(8000)});
+      if(!response.ok)throw new Error("Project lookup failed");
+      const [project]=await response.json();
+      if(!project)return res.status(404).json({error:"Project not found."});
+      const {validateUrl,publicIPv4}=require("./websiteKnowledge");
+      const url=validateUrl(project.url);
+      if(url.search||url.hash)throw new Error("Invalid URL");
+      const resolver=new (require("node:dns").promises.Resolver)({timeout:2000,tries:1});
+      const addresses=await resolver.resolve4(url.hostname);
+      if(!addresses.length||addresses.some(ip=>!publicIPv4(ip)))return res.status(400).json({error:"Target must resolve to public IPv4 addresses."});
+      const receipt=crypto.createHmac("sha256",process.env.QA_GITHUB_TOKEN).update(JSON.stringify([req.user.id,project.id,project.url,project.environment,"authorization-v1"])).digest("hex");
+      const saved=await fetch(endpoint,{method:"PATCH",headers,body:JSON.stringify({approval_receipt:receipt}),signal:AbortSignal.timeout(8000)});
+      if(!saved.ok)throw new Error("Approval storage failed");
+      res.json({approved:true,executionEnabled:targets().includes(project.url)});
+    }catch(e){console.error("QA approval",e.name);res.status(422).json({error:"Unable to verify public DNS or save approval. Check the URL and database setup."});}
+  });
+  app.get("/qa/projects/approvals",requireAuth,guard,async(req,res)=>{
+    try{
+      const response=await fetch(process.env.SUPABASE_URL.replace(/\/$/,"")+"/rest/v1/qa_projects?select=id,url,environment,approval_receipt&owner_id=eq."+req.user.id,{headers:{apikey:process.env.SUPABASE_ANON_KEY,Authorization:req.get("authorization")},signal:AbortSignal.timeout(8000)});
+      if(!response.ok)throw new Error("Project lookup failed");
+      const rows=await response.json();
+      res.json({approved:rows.filter(p=>p.approval_receipt===crypto.createHmac("sha256",process.env.QA_GITHUB_TOKEN).update(JSON.stringify([req.user.id,p.id,p.url,p.environment,"authorization-v1"])).digest("hex")).map(p=>p.id)});
+    }catch(e){res.status(503).json({error:"Approval storage unavailable."});}
+  });
   app.get("/qa/targets",requireAuth,guard,(req,res)=>res.json({targets:targets()}));
   app.post("/qa/runs",requireAuth,guard,async(req,res)=>{
     const suite=req.body?.suite||"regression";
