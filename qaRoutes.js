@@ -38,12 +38,12 @@ function mount(app, requireAuth) {
       const url=validateUrl(project.url);
       if(url.search||url.hash)throw new Error("Invalid URL");
       const resolver=new (require("node:dns").promises.Resolver)({timeout:2000,tries:1});
-      const addresses=await resolver.resolve4(url.hostname);
-      if(!addresses.length||addresses.some(ip=>!publicIPv4(ip)))return res.status(400).json({error:"Target must resolve to public IPv4 addresses."});
+      const addresses=await resolver.resolve4(url.hostname).catch(()=>[]);
+      const network=addresses.length&&addresses.every(publicIPv4)?"public":"private-or-unresolved";
       const receipt=crypto.createHmac("sha256",process.env.QA_GITHUB_TOKEN).update(JSON.stringify([req.user.id,project.id,project.url,project.environment,"authorization-v1"])).digest("hex");
       const saved=await fetch(endpoint,{method:"PATCH",headers,body:JSON.stringify({approval_receipt:receipt}),signal:AbortSignal.timeout(8000)});
       if(!saved.ok)throw new Error("Approval storage failed");
-      res.json({approved:true,executionEnabled:targets().includes(project.url)});
+      res.json({approved:true,network,executionEnabled:targets().includes(project.url)});
     }catch(e){console.error("QA approval",e.name);res.status(422).json({error:"Unable to verify public DNS or save approval. Check the URL and database setup."});}
   });
   app.get("/qa/projects/approvals",requireAuth,guard,async(req,res)=>{
