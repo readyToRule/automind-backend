@@ -2,6 +2,13 @@ const crypto = require("node:crypto");
 const ROOT = "https://api.github.com/repos/readyToRule/ai-automation-website";
 const WORKFLOW = "/actions/workflows/qa-regression.yml";
 const CASES = [{id:"AUTH-001",title:"Unauthorized dashboard access"},{id:"NAV-001",title:"Login navigation"}];
+const PUBLIC_CASES=[{id:"WEB-001",title:"Public page responds and renders"},{id:"WEB-002",title:"Document has a title"}];
+const DEFAULT_TARGET="https://ai-automation-website-puce.vercel.app/";
+function targets(){
+  return [...new Set([DEFAULT_TARGET,...(process.env.QA_APPROVED_URLS||"").split(",").map(s=>s.trim()).filter(Boolean)])].filter(s=>{
+    try{const u=new URL(s);return u.protocol==="https:"&&!u.username&&!u.password&&!u.port&&!u.search&&!u.hash&&u.hostname.includes(".")&&!require("node:net").isIP(u.hostname)&&!u.hostname.endsWith(".local");}catch{return false;}
+  });
+}
 const usage = new Map();
 let dispatching = false;
 async function github(path, method="GET", body) {
@@ -9,7 +16,7 @@ async function github(path, method="GET", body) {
   if (!response.ok) throw new Error("GitHub status "+response.status);
   return response.status===204?null:response.json();
 }
-function signature(id,user) {return crypto.createHmac("sha256",process.env.QA_GITHUB_TOKEN).update(id+":"+user).digest("hex");}
+function signature(id,user,suite="regression") {return crypto.createHmac("sha256",process.env.QA_GITHUB_TOKEN).update(id+":"+user+":"+suite).digest("hex");}
 function mount(app, requireAuth) {
   const guard = (req,res,next) => {
     res.set("Cache-Control","no-store");
@@ -17,7 +24,11 @@ function mount(app, requireAuth) {
     if (!req.user.email_confirmed_at || req.user.email?.toLowerCase()!==process.env.QA_ALLOWED_EMAIL.trim().toLowerCase()) return res.status(403).json({error:"QA pilot access is restricted."});
     next();
   };
+  app.get("/qa/targets",requireAuth,guard,(req,res)=>res.json({targets:targets()}));
   app.post("/qa/runs",requireAuth,guard,async(req,res)=>{
+    const suite=req.body?.suite||"regression";
+    const target=req.body?.target||DEFAULT_TARGET;
+    if(!["regression","public"].includes(suite)||!targets().includes(target)||(suite==="regression"&&target!==DEFAULT_TARGET))return res.status(400).json({error:"Select an approved target and suite."});
     const now=Date.now(), user=req.user.id;
     if(dispatching || now-(usage.get(user)||0)<120000) return res.status(429).json({error:"Wait two minutes before starting another run."});
     dispatching=true; usage.set(user,now);
@@ -25,25 +36,26 @@ function mount(app, requireAuth) {
     try {
       const active=await github(WORKFLOW+"/runs?per_page=10");
       if(active.workflow_runs.some(r=>r.status!=="completed")) return res.status(409).json({error:"A regression run is already active."});
-      await github(WORKFLOW+"/dispatches","POST",{ref:"main",inputs:{request_id:id}});
-      res.status(202).json({id,ticket:signature(id,user)});
+      await github(WORKFLOW+"/dispatches","POST",{ref:"main",inputs:{request_id:id,suite,target_url:target}});
+      res.status(202).json({id,ticket:signature(id,user,suite),suite,cases:suite==="public"?PUBLIC_CASES:CASES});
     } catch(e){console.error("QA dispatch",e.message);res.status(502).json({error:"Unable to start regression. Check runner configuration."});}
     finally{dispatching=false;}
   });
   app.get("/qa/runs/:id",requireAuth,guard,async(req,res)=>{
-    const id=req.params.id, ticket=req.get("x-qa-ticket")||"";
-    if(!/^[a-f0-9-]{36}$/.test(id)||!/^[a-f0-9]{64}$/.test(ticket)||!crypto.timingSafeEqual(Buffer.from(ticket),Buffer.from(signature(id,req.user.id)))) return res.status(404).json({error:"Run not found."});
+    const id=req.params.id, ticket=req.get("x-qa-ticket")||"", suite=req.get("x-qa-suite")||"regression";
+    if(!/^[a-f0-9-]{36}$/.test(id)||!/^[a-f0-9]{64}$/.test(ticket)||!crypto.timingSafeEqual(Buffer.from(ticket),Buffer.from(signature(id,req.user.id,suite)))) return res.status(404).json({error:"Run not found."});
     try {
       const data=await github(WORKFLOW+"/runs?event=workflow_dispatch&branch=main&per_page=50");
       const run=data.workflow_runs.find(r=>r.display_title==="QA "+id);
-      if(!run) return res.json({status:"queued",cases:CASES.map(c=>({...c,status:"pending"}))});
+      if(!run) return res.json({status:"queued",cases:(suite==="public"?PUBLIC_CASES:CASES).map(c=>({...c,status:"pending"}))});
       const jobs=await github("/actions/runs/"+run.id+"/jobs");
       const steps=jobs.jobs.flatMap(j=>j.steps||[]);
-      const cases=CASES.map(c=>{
+      const selected=suite==="public"?PUBLIC_CASES:CASES;
+      const cases=selected.map(c=>{
         const s=steps.find(x=>x.name===c.id);
         return {...c,status:s?.conclusion==="success"?"passed":s?.conclusion==="failure"?"failed":s?.status==="in_progress"?"running":run.status==="completed"?"blocked":"pending"};
       });
-      res.json({status:run.status,conclusion:run.conclusion,cases,startedAt:run.run_started_at,finishedAt:run.status==="completed"?run.updated_at:null,runNumber:run.run_number});
+      res.json({stages:steps.map(s=>({name:s.name,status:s.status,conclusion:s.conclusion,startedAt:s.started_at,finishedAt:s.completed_at})),status:run.status,conclusion:run.conclusion,cases,startedAt:run.run_started_at,finishedAt:run.status==="completed"?run.updated_at:null,runNumber:run.run_number});
     }catch(e){console.error("QA status",e.message);res.status(502).json({error:"Unable to retrieve execution status."});}
   });
 }
